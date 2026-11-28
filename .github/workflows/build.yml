@@ -47,8 +47,8 @@ jobs:
               applicationId = "com.geminibubble.app"
               minSdk = 26
               targetSdk = 35
-              versionCode = 3
-              versionName = "1.2.0"
+              versionCode = 4
+              versionName = "1.3.0"
             }
             compileOptions {
               sourceCompatibility = JavaVersion.VERSION_17
@@ -72,7 +72,8 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
-              <activity android:name=".SyncActivity" android:exported="false"/>
+              <activity android:name=".SyncActivity" android:exported="false" android:process=":sync"/>
+              <service android:name=".SyncWorkerService" android:exported="false" android:process=":sync"/>
               <service android:name=".BubbleService" android:exported="false" android:foregroundServiceType="specialUse">
                 <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Floating aurora bubble for Gemini usage percentages"/>
               </service>
@@ -99,6 +100,9 @@ jobs:
           import android.webkit.*
           import android.widget.*
           import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import kotlin.concurrent.thread
           import kotlin.math.abs
           import kotlin.math.hypot
           import kotlin.math.max
@@ -107,21 +111,22 @@ jobs:
             const val ACTION_UPDATED = "com.geminibubble.app.UPDATED"
             const val ACTION_CONFIG = "com.geminibubble.app.CONFIG"
             const val ACTION_SYNC_NOW = "com.geminibubble.app.SYNC_NOW"
+            const val ACTION_SYNC_RESULT = "com.geminibubble.app.SYNC_RESULT"
             const val GEMINI_URL = "https://gemini.google.com/usage"
             const val EXTRACT_JS = "(function(){const t=(document.body&&document.body.innerText)||'';const ls=t.split(/\\r?\\n/).map(s=>s.trim()).filter(Boolean);function fp(ks){for(let i=0;i<ls.length;i++){const lo=ls[i].toLowerCase();if(ks.some(k=>lo.includes(k))){const w=ls.slice(i,i+4).join(' ');const m=w.match(/(\\d{1,3})\\s*%/);if(m){const v=parseInt(m[1],10);return /restante|remaining|left|disponible/i.test(w)?v:Math.max(0,Math.min(100,100-v));}}}return -1;}let h5=fp(['5 hour','5-hour','5 hora','5 horas','five hour']);let wk=fp(['weekly','semanal','semana','week']);if(h5<0||wk<0){const all=[...ls.join(' ').matchAll(/(\\d{1,3})\\s*%/g)].map(m=>parseInt(m[1],10));if(h5<0&&all.length>=1)h5=Math.max(0,Math.min(100,100-all[0]));if(wk<0&&all.length>=2)wk=Math.max(0,Math.min(100,100-all[1]));}return JSON.stringify({h5:h5,wk:wk});})();"
 
-            private fun prefs(c: Context) = c.getSharedPreferences("gemini_bubble", Context.MODE_PRIVATE)
+            private fun prefs(c: Context) = c.applicationContext.getSharedPreferences("gemini_bubble", Context.MODE_PRIVATE)
             fun get5h(c: Context) = prefs(c).getInt("h5", 100).coerceIn(0, 100)
             fun getWk(c: Context) = prefs(c).getInt("wk", 100).coerceIn(0, 100)
             fun getTs(c: Context) = prefs(c).getLong("ts_ms", 0L)
             fun isAuto(c: Context) = prefs(c).getBoolean("auto", true)
-            fun getMin(c: Context) = prefs(c).getInt("min", 2).coerceIn(2, 60)
+            fun getMin(c: Context) = prefs(c).getInt("min", 5).coerceIn(2, 60)
             fun isRun(c: Context) = prefs(c).getBoolean("run", false)
             fun setRun(c: Context, v: Boolean) = prefs(c).edit().putBoolean("run", v).apply()
 
             fun saveConfig(c: Context, auto: Boolean, min: Int) {
               prefs(c).edit().putBoolean("auto", auto).putInt("min", min.coerceIn(2, 60)).apply()
-              c.sendBroadcast(Intent(ACTION_CONFIG).setPackage(c.packageName))
+              c.applicationContext.sendBroadcast(Intent(ACTION_CONFIG).setPackage(c.packageName))
             }
 
             fun save(c: Context, h5: Int, wk: Int) {
@@ -130,7 +135,7 @@ jobs:
                 .putInt("wk", wk.coerceIn(0, 100))
                 .putLong("ts_ms", System.currentTimeMillis())
                 .apply()
-              c.sendBroadcast(Intent(ACTION_UPDATED).setPackage(c.packageName))
+              c.applicationContext.sendBroadcast(Intent(ACTION_UPDATED).setPackage(c.packageName))
             }
 
             fun relTime(ts: Long): String {
@@ -141,6 +146,29 @@ jobs:
                 sec < 3600L -> "hace ${sec / 60L}m"
                 else -> "hace ${sec / 3600L}h"
               }
+            }
+
+            fun parsePlainText(raw: String): Pair<Int, Int>? {
+              val text = raw.replace(Regex("<[^>]+>"), "\n")
+              val lines = text.split(Regex("\\r?\\n")).map { it.trim() }.filter { it.isNotEmpty() }
+              fun findPct(keys: List<String>): Int {
+                for (i in lines.indices) {
+                  val lo = lines[i].lowercase()
+                  if (keys.any { lo.contains(it) }) {
+                    val w = lines.subList(i, minOf(i + 4, lines.size)).joinToString(" ")
+                    val m = Regex("(\\d{1,3})\\s*%").find(w)
+                    if (m != null) {
+                      val v = m.groupValues[1].toIntOrNull() ?: continue
+                      val isRem = Regex("restante|remaining|left|disponible", RegexOption.IGNORE_CASE).containsMatchIn(w)
+                      return if (isRem) v.coerceIn(0, 100) else (100 - v).coerceIn(0, 100)
+                    }
+                  }
+                }
+                return -1
+              }
+              val h5 = findPct(listOf("5 hour", "5-hour", "5 hora", "5 horas", "five hour"))
+              val wk = findPct(listOf("weekly", "semanal", "semana", "week"))
+              return if (h5 in 0..100 && wk in 0..100) Pair(h5, wk) else null
             }
           }
 
@@ -161,43 +189,75 @@ jobs:
             setStroke(dp(c, 2), 0xCCFFFFFF.toInt())
           }
 
+          /**
+           * Main-process overlay service. NEVER loads WebView/Chromium so resident RAM stays ~20-40 MB.
+           */
           class BubbleService : Service() {
             companion object {
               const val STOP = "com.geminibubble.app.STOP"
               const val CH = "gb_ch_min_v2"
             }
+
             private lateinit var wm: WindowManager
+            private lateinit var pm: PowerManager
             private val handler = Handler(Looper.getMainLooper())
             private var view: View? = null
             private var dismissView: TextView? = null
-            private var bgWebView: WebView? = null
+            private var dBgNormal: GradientDrawable? = null
+            private var dBgActive: GradientDrawable? = null
             private var tv5: TextView? = null
             private var tvW: TextView? = null
             private var tvT: TextView? = null
-            private var syncFound = false
+            private var screenOn = true
+            private var lastSyncTriggerMs = 0L
 
             private val tickTask = object : Runnable {
               override fun run() {
-                refresh()
-                handler.postDelayed(this, 15_000L)
+                if (screenOn) {
+                  refreshTextOnly()
+                  handler.postDelayed(this, 60_000L)
+                }
               }
             }
 
             private val autoSyncTask = object : Runnable {
               override fun run() {
-                if (Store.isAuto(this@BubbleService)) {
-                  triggerBgSync()
-                  handler.postDelayed(this, Store.getMin(this@BubbleService) * 60_000L)
+                if (!screenOn || !Store.isAuto(this@BubbleService)) return
+                launchSyncWorker()
+                handler.postDelayed(this, Store.getMin(this@BubbleService) * 60_000L)
+              }
+            }
+
+            private val appRx = object : BroadcastReceiver() {
+              override fun onReceive(c: Context?, i: Intent?) {
+                when (i?.action) {
+                  Store.ACTION_SYNC_RESULT -> {
+                    val h5 = i.getIntExtra("h5", -1)
+                    val wk = i.getIntExtra("wk", -1)
+                    if (h5 in 0..100 && wk in 0..100) {
+                      Store.save(this@BubbleService, h5, wk)
+                    }
+                  }
+                  Store.ACTION_UPDATED -> { refreshTextOnly(); updateNotif() }
+                  Store.ACTION_CONFIG -> scheduleTimers(false)
+                  Store.ACTION_SYNC_NOW -> launchSyncWorker()
                 }
               }
             }
 
-            private val rx = object : BroadcastReceiver() {
+            private val screenRx = object : BroadcastReceiver() {
               override fun onReceive(c: Context?, i: Intent?) {
                 when (i?.action) {
-                  Store.ACTION_UPDATED -> { refresh(); updateNotif() }
-                  Store.ACTION_CONFIG -> scheduleAutoSync(false)
-                  Store.ACTION_SYNC_NOW -> triggerBgSync()
+                  Intent.ACTION_SCREEN_OFF -> {
+                    screenOn = false
+                    handler.removeCallbacks(tickTask)
+                    handler.removeCallbacks(autoSyncTask)
+                  }
+                  Intent.ACTION_SCREEN_ON -> {
+                    screenOn = true
+                    refreshTextOnly()
+                    scheduleTimers(false)
+                  }
                 }
               }
             }
@@ -207,6 +267,9 @@ jobs:
             override fun onCreate() {
               super.onCreate()
               wm = getSystemService(WINDOW_SERVICE) as WindowManager
+              pm = getSystemService(POWER_SERVICE) as PowerManager
+              screenOn = pm.isInteractive
+
               val nm = getSystemService(NotificationManager::class.java)
               nm.deleteNotificationChannel("gb_ch")
               nm.createNotificationChannel(
@@ -219,82 +282,59 @@ jobs:
               )
               if (Build.VERSION.SDK_INT >= 34) startForeground(1, notif(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
               else startForeground(1, notif())
+
               Store.setRun(this, true)
-              val filter = IntentFilter().apply {
+
+              val appFilter = IntentFilter().apply {
                 addAction(Store.ACTION_UPDATED)
                 addAction(Store.ACTION_CONFIG)
                 addAction(Store.ACTION_SYNC_NOW)
+                addAction(Store.ACTION_SYNC_RESULT)
               }
-              if (Build.VERSION.SDK_INT >= 33) registerReceiver(rx, filter, Context.RECEIVER_NOT_EXPORTED)
-              else registerReceiver(rx, filter)
+              if (Build.VERSION.SDK_INT >= 33) registerReceiver(appRx, appFilter, Context.RECEIVER_NOT_EXPORTED)
+              else registerReceiver(appRx, appFilter)
+
+              val screenFilter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+              }
+              registerReceiver(screenRx, screenFilter)
+
               showBubble()
-              handler.postDelayed(tickTask, 15_000L)
-              scheduleAutoSync(true)
+              scheduleTimers(true)
             }
 
             override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
               if (i?.action == STOP) { stopSelf(); return START_NOT_STICKY }
-              refresh()
+              refreshTextOnly()
               return START_STICKY
             }
 
-            private fun scheduleAutoSync(runSoon: Boolean) {
+            private fun scheduleTimers(initial: Boolean) {
+              handler.removeCallbacks(tickTask)
               handler.removeCallbacks(autoSyncTask)
+              if (!screenOn) return
+
+              handler.postDelayed(tickTask, 60_000L)
+
               if (Store.isAuto(this)) {
-                val delay = if (runSoon) 3_000L else Store.getMin(this) * 60_000L
+                val intervalMs = Store.getMin(this) * 60_000L
+                val elapsed = System.currentTimeMillis() - lastSyncTriggerMs
+                val delay = when {
+                  initial -> 3_000L
+                  elapsed >= intervalMs -> 2_000L
+                  else -> (intervalMs - elapsed).coerceAtLeast(2_000L)
+                }
                 handler.postDelayed(autoSyncTask, delay)
               }
             }
 
-            @SuppressLint("SetJavaScriptEnabled")
-            private fun ensureBgWebView(): WebView {
-              bgWebView?.let { return it }
-              val wv = WebView(this).apply {
-                alpha = 0f
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                webViewClient = object : WebViewClient() {
-                  override fun onPageFinished(v: WebView?, u: String?) {
-                    syncFound = false
-                    listOf(3_000L, 6_000L, 10_000L).forEach { delay ->
-                      handler.postDelayed({ if (!syncFound) evalBgUsage() }, delay)
-                    }
-                  }
-                }
-              }
-              CookieManager.getInstance().setAcceptCookie(true)
-              CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
-              val lp = WindowManager.LayoutParams(
-                1, 1, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-                PixelFormat.TRANSLUCENT
-              ).apply { gravity = Gravity.TOP or Gravity.START; x = 0; y = 0 }
-              wm.addView(wv, lp)
-              bgWebView = wv
-              return wv
-            }
-
-            private fun triggerBgSync() {
+            private fun launchSyncWorker() {
+              if (!pm.isInteractive) return
+              lastSyncTriggerMs = System.currentTimeMillis()
               try {
-                syncFound = false
-                ensureBgWebView().loadUrl(Store.GEMINI_URL)
+                startService(Intent(this, SyncWorkerService::class.java))
               } catch (_: Exception) {}
-            }
-
-            private fun evalBgUsage() {
-              val wv = bgWebView ?: return
-              wv.evaluateJavascript(Store.EXTRACT_JS) { res ->
-                try {
-                  val s = res?.trim()?.removeSurrounding("\"")?.replace("\\\"", "\"") ?: "{}"
-                  val o = JSONObject(s)
-                  val h5 = o.optInt("h5", -1)
-                  val wk = o.optInt("wk", -1)
-                  if (h5 in 0..100 && wk in 0..100) {
-                    syncFound = true
-                    Store.save(this, h5, wk)
-                  }
-                } catch (_: Exception) {}
-              }
             }
 
             @SuppressLint("ClickableViewAccessibility")
@@ -304,6 +344,9 @@ jobs:
               val sw = dm.widthPixels
               val sh = dm.heightPixels
 
+              dBgNormal = dismissBg(this, false)
+              dBgActive = dismissBg(this, true)
+
               val dSize = dp(this, 56)
               val dView = TextView(this).apply {
                 text = "✕"
@@ -311,7 +354,7 @@ jobs:
                 textSize = 22f
                 setTypeface(null, Typeface.BOLD)
                 gravity = Gravity.CENTER
-                background = dismissBg(context, false)
+                background = dBgNormal
                 elevation = dp(context, 8).toFloat()
                 visibility = View.GONE
               }
@@ -399,7 +442,7 @@ jobs:
                       val nowOver = dist < dp(this, 72)
                       if (nowOver != overDismiss) {
                         overDismiss = nowOver
-                        dismissView?.background = dismissBg(this, overDismiss)
+                        dismissView?.background = if (overDismiss) dBgActive else dBgNormal
                         dismissView?.scaleX = if (overDismiss) 1.18f else 1f
                         dismissView?.scaleY = if (overDismiss) 1.18f else 1f
                       }
@@ -410,7 +453,7 @@ jobs:
                     dismissView?.visibility = View.GONE
                     dismissView?.scaleX = 1f
                     dismissView?.scaleY = 1f
-                    dismissView?.background = dismissBg(this, false)
+                    dismissView?.background = dBgNormal
                     if (drag && overDismiss) {
                       stopSelf()
                     } else if (!drag) {
@@ -421,13 +464,16 @@ jobs:
                   else -> false
                 }
               }
-              wm.addView(box, lp); view = box; refresh()
+              wm.addView(box, lp); view = box; refreshTextOnly()
             }
 
-            private fun refresh() {
-              tv5?.text = "5h ${Store.get5h(this)}%"
-              tvW?.text = "S ${Store.getWk(this)}%"
-              tvT?.text = Store.relTime(Store.getTs(this))
+            private fun refreshTextOnly() {
+              val s5 = "5h ${Store.get5h(this)}%"
+              val sW = "S ${Store.getWk(this)}%"
+              val sT = Store.relTime(Store.getTs(this))
+              if (tv5?.text?.toString() != s5) tv5?.text = s5
+              if (tvW?.text?.toString() != sW) tvW?.text = sW
+              if (tvT?.text?.toString() != sT) tvT?.text = sT
             }
 
             private fun notif(): Notification {
@@ -449,13 +495,163 @@ jobs:
               super.onDestroy()
               Store.setRun(this, false)
               handler.removeCallbacksAndMessages(null)
-              try { unregisterReceiver(rx) } catch (_: Exception) {}
-              view?.let { try { wm.removeView(it) } catch (_: Exception) {} }; view = null
-              dismissView?.let { try { wm.removeView(it) } catch (_: Exception) {} }; dismissView = null
-              bgWebView?.let {
-                try { wm.removeView(it) } catch (_: Exception) {}
-                it.destroy()
-              }; bgWebView = null
+              try { unregisterReceiver(appRx) } catch (_: Exception) {}
+              try { unregisterReceiver(screenRx) } catch (_: Exception) {}
+              view?.setOnTouchListener(null)
+              view?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+              dismissView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+              view = null; dismissView = null; tv5 = null; tvW = null; tvT = null
+              dBgNormal = null; dBgActive = null
+            }
+          }
+
+          /**
+           * Ephemeral sync worker running in isolated :sync process.
+           * 1) Tries direct HTTP with saved cookies first.
+           * 2) Falls back to ephemeral WebView, completely destroys it, and kills :sync process
+           *    so 100% of Chromium/WebView memory is released immediately.
+           */
+          class SyncWorkerService : Service() {
+            companion object {
+              @Volatile var syncActivityVisible = false
+            }
+
+            private val handler = Handler(Looper.getMainLooper())
+            private var wm: WindowManager? = null
+            private var wv: WebView? = null
+            private var finished = false
+
+            override fun onBind(i: Intent?): IBinder? = null
+
+            override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+              if (finished) return START_NOT_STICKY
+              handler.postDelayed({ finishAndRelease(null) }, 15_000L)
+              tryHttpFirst()
+              return START_NOT_STICKY
+            }
+
+            private fun tryHttpFirst() {
+              val cookie = try { CookieManager.getInstance().getCookie(Store.GEMINI_URL) } catch (_: Exception) { null }
+              if (cookie.isNullOrBlank()) {
+                handler.post { runEphemeralWebView() }
+                return
+              }
+              thread(start = true) {
+                var parsed: Pair<Int, Int>? = null
+                var conn: HttpURLConnection? = null
+                try {
+                  conn = (URL(Store.GEMINI_URL).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                    instanceFollowRedirects = true
+                    setRequestProperty("Cookie", cookie)
+                    setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36")
+                  }
+                  if (conn.responseCode in 200..299) {
+                    val body = conn.inputStream.bufferedReader().use { it.readText() }
+                    parsed = Store.parsePlainText(body)
+                  }
+                } catch (_: Exception) {
+                } finally {
+                  try { conn?.disconnect() } catch (_: Exception) {}
+                }
+                handler.post {
+                  if (finished) return@post
+                  if (parsed != null) finishAndRelease(parsed)
+                  else runEphemeralWebView()
+                }
+              }
+            }
+
+            @SuppressLint("SetJavaScriptEnabled")
+            private fun runEphemeralWebView() {
+              if (finished) return
+              try {
+                wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                val web = WebView(applicationContext).apply {
+                  alpha = 0f
+                  settings.javaScriptEnabled = true
+                  settings.domStorageEnabled = true
+                  settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                  webViewClient = object : WebViewClient() {
+                    override fun onPageFinished(v: WebView?, u: String?) {
+                      listOf(3_000L, 6_000L, 10_000L).forEach { delay ->
+                        handler.postDelayed({ if (!finished) evalWebView() }, delay)
+                      }
+                    }
+                  }
+                }
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+                val lp = WindowManager.LayoutParams(
+                  1, 1, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                  PixelFormat.TRANSLUCENT
+                ).apply { gravity = Gravity.TOP or Gravity.START; x = 0; y = 0 }
+                wm?.addView(web, lp)
+                wv = web
+                web.loadUrl(Store.GEMINI_URL)
+              } catch (_: Exception) {
+                finishAndRelease(null)
+              }
+            }
+
+            private fun evalWebView() {
+              val web = wv ?: return
+              web.evaluateJavascript(Store.EXTRACT_JS) { res ->
+                if (finished) return@evaluateJavascript
+                try {
+                  val s = res?.trim()?.removeSurrounding("\"")?.replace("\\\"", "\"") ?: "{}"
+                  val o = JSONObject(s)
+                  val h5 = o.optInt("h5", -1)
+                  val wk = o.optInt("wk", -1)
+                  if (h5 in 0..100 && wk in 0..100) {
+                    finishAndRelease(Pair(h5, wk))
+                  }
+                } catch (_: Exception) {}
+              }
+            }
+
+            private fun destroyWebViewCompletely() {
+              val web = wv ?: return
+              wv = null
+              try {
+                web.stopLoading()
+                web.loadUrl("about:blank")
+                web.clearHistory()
+                web.clearCache(true)
+                web.removeAllViews()
+                wm?.removeView(web)
+                web.destroy()
+              } catch (_: Exception) {}
+              wm = null
+            }
+
+            private fun finishAndRelease(result: Pair<Int, Int>?) {
+              if (finished) return
+              finished = true
+              handler.removeCallbacksAndMessages(null)
+              if (result != null) {
+                sendBroadcast(
+                  Intent(Store.ACTION_SYNC_RESULT)
+                    .setPackage(packageName)
+                    .putExtra("h5", result.first)
+                    .putExtra("wk", result.second)
+                )
+              }
+              destroyWebViewCompletely()
+              stopSelf()
+              if (!syncActivityVisible) {
+                handler.postDelayed({
+                  if (!syncActivityVisible) Process.killProcess(Process.myPid())
+                }, 400L)
+              }
+            }
+
+            override fun onDestroy() {
+              super.onDestroy()
+              handler.removeCallbacksAndMessages(null)
+              destroyWebViewCompletely()
             }
           }
 
@@ -464,7 +660,18 @@ jobs:
             private lateinit var lbMin: TextView; private lateinit var cbAuto: CheckBox; private lateinit var sbMin: SeekBar
             private lateinit var lb5: TextView; private lateinit var lbW: TextView
             private lateinit var sb5: SeekBar; private lateinit var sbW: SeekBar; private lateinit var btnToggle: Button
-            private val rx = object : BroadcastReceiver() { override fun onReceive(c: Context?, i: Intent?) { render() } }
+            private val rx = object : BroadcastReceiver() {
+              override fun onReceive(c: Context?, i: Intent?) {
+                if (i?.action == Store.ACTION_SYNC_RESULT) {
+                  val h5 = i.getIntExtra("h5", -1)
+                  val wk = i.getIntExtra("wk", -1)
+                  if (h5 in 0..100 && wk in 0..100 && !Store.isRun(this@MainActivity)) {
+                    Store.save(this@MainActivity, h5, wk)
+                  }
+                }
+                render()
+              }
+            }
 
             override fun onCreate(b: Bundle?) {
               super.onCreate(b)
@@ -474,7 +681,7 @@ jobs:
                 setPadding(dp(context, 20), dp(context, 22), dp(context, 20), dp(context, 24))
               }
               root.addView(TextView(this).apply { text = "UsageBubble Gemini"; textSize = 24f; setTypeface(null, Typeface.BOLD); setTextColor(0xFF1565C0.toInt()) })
-              root.addView(TextView(this).apply { text = "Burbuja compacta aurora para 5h y semanal (S). Arrastrala a la X de abajo para cerrarla."; textSize = 13f; setTextColor(0xFF486581.toInt()); setPadding(0, dp(context, 4), 0, dp(context, 16)) })
+              root.addView(TextView(this).apply { text = "Modo bajo consumo RAM: sincronización aislada y pausa automática con pantalla apagada."; textSize = 13f; setTextColor(0xFF486581.toInt()); setPadding(0, dp(context, 4), 0, dp(context, 16)) })
 
               val preview = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; background = auroraBg(context)
@@ -503,7 +710,7 @@ jobs:
                 setBackgroundColor(0xFFE8F0FE.toInt()); setTextColor(0xFF0D47A1.toInt())
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(context, 8) }
               }
-              btnSync.setOnClickListener { startActivity(Intent(this, SyncActivity::class.java)) }
+              btnSync.setOnClickListener { startActivityForResult(Intent(this, SyncActivity::class.java), 202) }
               root.addView(btnSync)
 
               val btnNow = Button(this).apply {
@@ -518,7 +725,7 @@ jobs:
               root.addView(btnNow)
 
               cbAuto = CheckBox(this).apply {
-                text = "Auto-actualización activa"
+                text = "Auto-actualización activa (se pausa al apagar pantalla)"
                 setTextColor(0xFF102A43.toInt())
                 setPadding(0, dp(context, 16), 0, dp(context, 4))
               }
@@ -528,7 +735,7 @@ jobs:
               sbMin.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
                   val m = p + 2
-                  lbMin.text = "Frecuencia: cada $m min (mínimo 2 min)"
+                  lbMin.text = "Frecuencia: cada $m min (por defecto 5 min)"
                   if (u) Store.saveConfig(this@MainActivity, cbAuto.isChecked, m)
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
@@ -560,10 +767,26 @@ jobs:
               setContentView(ScrollView(this).apply { addView(root) })
             }
 
+            override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+              super.onActivityResult(req, res, data)
+              if (req == 202 && res == RESULT_OK && data != null) {
+                val h5 = data.getIntExtra("h5", -1)
+                val wk = data.getIntExtra("wk", -1)
+                if (h5 in 0..100 && wk in 0..100) {
+                  Store.save(this, h5, wk)
+                  render()
+                }
+              }
+            }
+
             override fun onResume() {
               super.onResume()
-              if (Build.VERSION.SDK_INT >= 33) registerReceiver(rx, IntentFilter(Store.ACTION_UPDATED), Context.RECEIVER_NOT_EXPORTED)
-              else registerReceiver(rx, IntentFilter(Store.ACTION_UPDATED))
+              val f = IntentFilter().apply {
+                addAction(Store.ACTION_UPDATED)
+                addAction(Store.ACTION_SYNC_RESULT)
+              }
+              if (Build.VERSION.SDK_INT >= 33) registerReceiver(rx, f, Context.RECEIVER_NOT_EXPORTED)
+              else registerReceiver(rx, f)
               render(); updateBtn()
             }
 
@@ -574,7 +797,7 @@ jobs:
               tv5.text = "5h $h5%"; tvW.text = "S $wk%"; tvT.text = Store.relTime(Store.getTs(this))
               cbAuto.isChecked = Store.isAuto(this)
               sbMin.progress = (m - 2).coerceIn(0, 58)
-              lbMin.text = "Frecuencia: cada $m min (mínimo 2 min)"
+              lbMin.text = "Frecuencia: cada $m min (por defecto 5 min)"
               sb5.progress = h5; sbW.progress = wk
               lb5.text = "Manual 5h: $h5%"; lbW.text = "Manual S: $wk%"
             }
@@ -605,42 +828,63 @@ jobs:
           }
 
           class SyncActivity : Activity() {
-            private lateinit var wv: WebView; private lateinit var st: TextView
+            private var wv: WebView? = null
+            private lateinit var st: TextView
+
             @SuppressLint("SetJavaScriptEnabled")
             override fun onCreate(b: Bundle?) {
               super.onCreate(b)
+              SyncWorkerService.syncActivityVisible = true
               val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
               val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBackgroundColor(0xFF1565C0.toInt()); setPadding(dp(context, 10), dp(context, 10), dp(context, 10), dp(context, 10)); gravity = Gravity.CENTER_VERTICAL }
               val title = TextView(this).apply { text = "Iniciá sesión en Gemini Usage"; setTextColor(Color.WHITE); textSize = 13f; layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
               val btn = Button(this).apply { text = "Leer ahora"; setBackgroundColor(Color.WHITE); setTextColor(0xFF0D47A1.toInt()) }
               bar.addView(title); bar.addView(btn)
               st = TextView(this).apply { text = "Cargando gemini.google.com/usage..."; setBackgroundColor(0xFFE8F0FE.toInt()); setTextColor(0xFF0D47A1.toInt()); setPadding(dp(context, 10), dp(context, 6), dp(context, 10), dp(context, 6)); textSize = 12f }
-              wv = WebView(this).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+              val web = WebView(this).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
+              wv = web
               CookieManager.getInstance().setAcceptCookie(true)
-              CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
-              wv.settings.javaScriptEnabled = true; wv.settings.domStorageEnabled = true
-              wv.webChromeClient = WebChromeClient()
-              wv.webViewClient = object : WebViewClient() {
+              CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+              web.settings.javaScriptEnabled = true; web.settings.domStorageEnabled = true
+              web.webChromeClient = WebChromeClient()
+              web.webViewClient = object : WebViewClient() {
                 override fun onPageFinished(v: WebView?, u: String?) { st.text = "Cuando veas tus porcentajes, tocá 'Leer ahora'." }
               }
               btn.setOnClickListener { readUsage() }
-              root.addView(bar); root.addView(st); root.addView(wv)
+              root.addView(bar); root.addView(st); root.addView(web)
               setContentView(root)
-              wv.loadUrl(Store.GEMINI_URL)
+              web.loadUrl(Store.GEMINI_URL)
             }
+
             private fun readUsage() {
-              wv.evaluateJavascript(Store.EXTRACT_JS) { res ->
+              wv?.evaluateJavascript(Store.EXTRACT_JS) { res ->
                 try {
                   val s = res?.trim()?.removeSurrounding("\"")?.replace("\\\"", "\"") ?: "{}"
                   val o = JSONObject(s); val h5 = o.optInt("h5", -1); val wk = o.optInt("wk", -1)
                   if (h5 in 0..100 && wk in 0..100) {
-                    Store.save(this, h5, wk)
                     CookieManager.getInstance().flush()
+                    val data = Intent().putExtra("h5", h5).putExtra("wk", wk)
+                    setResult(RESULT_OK, data)
+                    sendBroadcast(Intent(Store.ACTION_SYNC_RESULT).setPackage(packageName).putExtra("h5", h5).putExtra("wk", wk))
                     Toast.makeText(this, "Sincronizado: 5h $h5% · S $wk%", Toast.LENGTH_LONG).show()
                     finish()
                   } else st.text = "No se detectaron los porcentajes. Entrá a Ajustes → Límites de uso y tocá 'Leer ahora'."
                 } catch (_: Exception) { st.text = "No se pudo leer la página." }
               }
+            }
+
+            override fun onDestroy() {
+              super.onDestroy()
+              SyncWorkerService.syncActivityVisible = false
+              wv?.let { web ->
+                try {
+                  web.stopLoading()
+                  web.loadUrl("about:blank")
+                  web.removeAllViews()
+                  web.destroy()
+                } catch (_: Exception) {}
+              }
+              wv = null
             }
           }
           EOF
@@ -649,12 +893,12 @@ jobs:
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GeminiUsageBubble-v1.2.0-APK
+          name: GeminiUsageBubble-v1.3.0-APK
           path: app/build/outputs/apk/debug/app-debug.apk
       - name: Publish Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk GeminiUsageBubble-v1.2.0.apk
-          gh release delete v1.2.0 -y || true
-          gh release create v1.2.0 GeminiUsageBubble-v1.2.0.apk --title "GeminiUsageBubble v1.2.0" --notes "Bordes bloqueados, aparición en el centro al encender, zona de cierre con X abajo y notificación silenciosa sin icono en la barra superior.":
+          cp app/build/outputs/apk/debug/app-debug.apk GeminiUsageBubble-v1.3.0.apk
+          gh release delete v1.3.0 -y || true
+          gh release create v1.3.0 GeminiUsageBubble-v1.3.0.apk --title "GeminiUsageBubble v1.3.0" --notes "Optimización profunda de RAM: burbuja sin WebView en memoria, sincronización aislada en proceso :sync efímero con HTTP-first y destrucción total, pausa automática con pantalla apagada e intervalo por defecto de 5 minutos."
